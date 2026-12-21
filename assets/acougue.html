@@ -9,7 +9,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800;900&family=Marcellus&display=swap" rel="stylesheet">
 <script>try{var _q=new URLSearchParams(location.search),_h=new URLSearchParams((location.hash||'').replace(/^#/,''));
-if(_q.get('embed')==='1'||_h.get('embed')==='1')document.documentElement.classList.add('embedded');}catch(e){}</script>
+if(_q.get('embed')==='1'||_h.get('embed')==='1'||window.__AMANO_EMBED)document.documentElement.classList.add('embedded');}catch(e){}</script>
 <style>
 :root{
   --pr:#1a3a5c;--pr2:#0d2137;--gold:#c8a04a;--gold2:#a07030;
@@ -641,7 +641,7 @@ button,input,select,textarea{min-height:36px;}body{padding-bottom:max(env(safe-a
       <button class="btn btn-xs btn-ghost" onclick="loginMaster()">👑 Entrar como Master</button>
     </div>
   </div>
-  <p id="syncInfo" style="color:rgba(255,255,255,.55);font-size:.78rem;text-align:center;margin-top:16px;">Funciona online e offline · Sincronização automática · v16</p>
+  <p id="syncInfo" style="color:rgba(255,255,255,.55);font-size:.78rem;text-align:center;margin-top:16px;">Funciona online e offline · Sincronização automática · v18</p>
 </div>
 
 <!-- ══════════════ APP ══════════════ -->
@@ -2042,9 +2042,9 @@ function updateSyncInfo(d){
   const el=document.getElementById('syncInfo'); if(!el) return;
   d=d||getDB();
   const prodsCat=toArr(d.catalog).reduce((s,c)=>s+toArr(c&&c.produtos).length,0);
-  if(!_cloudReady){ el.textContent='☁️ Conectando automaticamente à nuvem (Firebase já configurado — nada para preencher neste aparelho)… • v16'; return; }
+  if(!_cloudReady){ el.textContent='☁️ Conectando automaticamente à nuvem (Firebase já configurado — nada para preencher neste aparelho)… • v18'; return; }
   el.textContent='☁️ '+toArr(d.producoes).length+' produções • '+toArr(d.entradas).length+' entradas • '
-    +toArr(d.catalog).length+' MPs / '+prodsCat+' produtos no catálogo • v16 sincronização protegida';
+    +toArr(d.catalog).length+' MPs / '+prodsCat+' produtos no catálogo • v18 sincronização protegida';
 }
 function pushCloudGestao(db){
   if(!firebaseRef) return Promise.resolve(false);
@@ -2079,8 +2079,8 @@ function saveDB(db,forceCloud){
   if(CHANNEL) CHANNEL.postMessage({type:'SYNC',ts:db.updatedAt,data:db});
   updateSyncInfo(db);
   if(forceCloud && firebaseRef){ firebaseRef.set(db).catch(e=>{ console.warn('Firebase save error:',e); _pendingCloudSave=true; updateSyncDot(false); }); }
-  else if(!firebaseRef || !_cloudReady){ _pendingCloudSave=true; updateSyncDot(false); if(!firebaseRef) carregarFirebaseAuto(); }
-  else pushCloudGestao(db);
+  else if(firebaseRef && _cloudReady){ pushCloudGestao(db); }
+  else { _pendingCloudSave=true; pushCloudRest(db); if(!firebaseRef) carregarFirebaseAuto(); }
 }
 function mergeDB(remote){
   if(!remote) return;
@@ -2105,6 +2105,7 @@ function mergeDB(remote){
     }
   }
   if(firebaseRef && _cloudReady && (grewRemote||_pendingCloudSave)){ _pendingCloudSave=false; pushCloudGestao(merged); }
+  else if(grewRemote){ pushCloudRest(merged); }
 }
 
 // BroadcastChannel
@@ -2149,8 +2150,12 @@ function _initAcougue(){ if(window.__acInit) return; window.__acInit=true;
     document.getElementById('stepSel').style.display='block';
     chipsEl.innerHTML=users.map(u=>`<span class="chip" onclick="quickLogin(${escAttr(jsStr(u))})">${u}</span>`).join('');
   }
-  // Carrega Firebase automaticamente (credenciais já embutidas)
+  // Carrega Firebase automaticamente (credenciais já embutidas) e, em
+  // paralelo, lê a nuvem direto (REST): os produtos aparecem mesmo se a
+  // biblioteca do Firebase demorar ou falhar neste aparelho/rede.
   carregarFirebaseAuto();
+  lerNuvemRest();
+  iniciarPollRest();
   updateSyncDot(false);
   if(EMBEDDED){
     // o operador já autenticado no app principal chega por postMessage
@@ -2189,31 +2194,122 @@ window.addEventListener('load',_initAcougue);
 // voltar a internet ou ao reabrir o app — antes era uma tentativa só, sem
 // tratamento de erro, e o compartilhamento ficava morto a sessão inteira.
 let _fbLoading=false, _fbTries=0, _fbRetryTimer=null;
+// ═══ NUVEM DIRETA (REST) — reserva que não depende da biblioteca ═══
+// O Açougue original lia o nó gestao_prod_v3 do Firebase producao-7c728.
+// Se a biblioteca (gstatic) não carregar ou travar no celular, o app ficava
+// "offline" e, num aparelho/origem nova sem dados locais, nenhum produto
+// aparecia — embora estivessem todos na nuvem. Esta via lê e grava o mesmo
+// nó direto por HTTPS (mesma regra de união, nunca apaga), então os produtos
+// aparecem e o status online/offline continua honesto.
+let _restOk=false, _restReading=false, _restPushing=false, _restQueued=null, _restLastPush=0, _restPoll=null;
+const _REST_NODE=(FIREBASE_CFG.databaseURL||'https://producao-7c728-default-rtdb.firebaseio.com')+'/gestao_prod_v3.json';
+function _fetchTimeout(url,opts,ms){
+  opts=opts||{};
+  if(typeof AbortController==='undefined') return fetch(url,opts);
+  const ctl=new AbortController(); const t=setTimeout(()=>ctl.abort(),ms||12000);
+  opts.signal=ctl.signal;
+  return fetch(url,opts).then(r=>{ clearTimeout(t); return r; },e=>{ clearTimeout(t); throw e; });
+}
+function lerNuvemRest(){
+  if(_restReading) return Promise.resolve(false);
+  if(firebaseRef && _cloudReady) return Promise.resolve(true); // tempo real já ativo
+  _restReading=true;
+  return _fetchTimeout(_REST_NODE,{cache:'no-store'},15000).then(r=>{
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    return r.json();
+  }).then(remote=>{
+    _restReading=false; _restOk=true; _cloudReady=true;
+    if(remote) mergeDB(remote);
+    updateSyncDot(true); updateSyncInfo();
+    if(currentUser) render();
+    if(_pendingCloudSave) pushCloudRest(getDB());
+    return true;
+  }).catch(e=>{
+    _restReading=false; _restOk=false; updateSyncDot(false);
+    console.warn('Leitura direta da nuvem falhou:',e);
+    return false;
+  });
+}
+function pushCloudRest(db){
+  if(firebaseRef && _cloudReady) return Promise.resolve(false); // via SDK
+  const intended=JSON.parse(JSON.stringify(db));
+  const agora=Date.now();
+  if(_restPushing || agora-_restLastPush<4000){
+    _restQueued=intended;
+    if(!_restPushing) setTimeout(()=>{ if(_restQueued){ const q=_restQueued; _restQueued=null; pushCloudRest(q); } },4200);
+    return Promise.resolve(false);
+  }
+  _restPushing=true; _restLastPush=agora;
+  const tentar=(vez)=>_fetchTimeout(_REST_NODE,{cache:'no-store',headers:{'X-Firebase-ETag':'true'}},15000).then(r=>{
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    const etag=r.headers.get('ETag');
+    return r.json().then(cur=>({cur,etag}));
+  }).then(({cur,etag})=>{
+    const merged=cur?mergeGestao(cur,intended):intended;
+    merged.updatedAt=intended.updatedAt||new Date().toISOString();
+    const headers={'Content-Type':'application/json'};
+    if(etag) headers['if-match']=etag;
+    return _fetchTimeout(_REST_NODE,{method:'PUT',headers,body:JSON.stringify(merged)},20000).then(r=>{
+      if(r.status===412 && vez<2) return tentar(vez+1); // outro aparelho gravou: relê e une de novo
+      if(!r.ok) throw new Error('HTTP '+r.status);
+      return r.json().catch(()=>merged);
+    });
+  });
+  return tentar(0).then(committed=>{
+    _restPushing=false; _restOk=true; _cloudReady=true; _pendingCloudSave=false;
+    updateSyncDot(true);
+    if(committed){
+      const local=getDB(); const merged=mergeGestao(local,committed);
+      if(countGestao(merged)>countGestao(local)){
+        try{ __ls.setItem(STORE,JSON.stringify(merged)); }catch(e){}
+        updateSyncInfo(merged); if(currentUser) render();
+      }
+    }
+    if(_restQueued){ const q=_restQueued; _restQueued=null; pushCloudRest(q); }
+    return true;
+  }).catch(e=>{
+    _restPushing=false; _restOk=false; _pendingCloudSave=true; updateSyncDot(false);
+    console.warn('Gravação direta na nuvem falhou:',e);
+    return false;
+  });
+}
+function iniciarPollRest(){
+  if(_restPoll) return;
+  _restPoll=setInterval(()=>{ if(!firebaseRef || !_cloudReady) lerNuvemRest(); },25000);
+}
+const _FB_CDNS=[
+  'https://www.gstatic.com/firebasejs/9.23.0/',
+  'https://cdnjs.cloudflare.com/ajax/libs/firebase/9.23.0/'
+];
+function _loadScriptTimeout(src,ms){
+  return new Promise((resolve,reject)=>{
+    const s=document.createElement('script'); let done=false;
+    const t=setTimeout(()=>{ if(!done){ done=true; s.remove(); reject(new Error('timeout '+src)); } },ms||9000);
+    s.onload=()=>{ if(!done){ done=true; clearTimeout(t); resolve(); } };
+    s.onerror=()=>{ if(!done){ done=true; clearTimeout(t); reject(new Error('erro '+src)); } };
+    s.src=src; document.head.appendChild(s);
+  });
+}
 function carregarFirebaseAuto(){
   if(firebaseRef) return;
   if(typeof firebase!=='undefined' && firebase.database){ initFirebase(FIREBASE_CFG); return; }
   if(_fbLoading) return;
   _fbLoading=true;
-  const fail=()=>{
-    _fbLoading=false; _fbTries++; updateSyncDot(false);
-    const wait=Math.min(30000, 2000*Math.pow(2,Math.min(_fbTries-1,4)));
-    clearTimeout(_fbRetryTimer);
-    _fbRetryTimer=setTimeout(carregarFirebaseAuto, wait);
-  };
-  const s1=document.createElement('script');
-  s1.src='https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js';
-  s1.onload=()=>{
-    const s2=document.createElement('script');
-    s2.src='https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js';
-    s2.onload=()=>{ _fbLoading=false; _fbTries=0; initFirebase(FIREBASE_CFG); };
-    s2.onerror=fail;
-    document.head.appendChild(s2);
-  };
-  s1.onerror=fail;
-  document.head.appendChild(s1);
+  const base=_FB_CDNS[_fbTries%_FB_CDNS.length];
+  const ext=base.includes('cdnjs')?'.min.js':'.js';
+  _loadScriptTimeout(base+'firebase-app-compat'+ext)
+    .then(()=>_loadScriptTimeout(base+'firebase-database-compat'+ext))
+    .then(()=>{ _fbLoading=false; _fbTries=0; initFirebase(FIREBASE_CFG); })
+    .catch(()=>{
+      _fbLoading=false; _fbTries++; updateSyncDot(false);
+      lerNuvemRest(); // produtos vêm pela via direta enquanto tenta de novo
+      const wait=Math.min(30000, 2000*Math.pow(2,Math.min(_fbTries-1,4)));
+      clearTimeout(_fbRetryTimer);
+      _fbRetryTimer=setTimeout(carregarFirebaseAuto, wait);
+    });
 }
-window.addEventListener('online',()=>{ if(!firebaseRef) carregarFirebaseAuto(); });
-document.addEventListener('visibilitychange',()=>{ if(!document.hidden && !firebaseRef) carregarFirebaseAuto(); });
+window.addEventListener('online',()=>{ if(!firebaseRef) carregarFirebaseAuto(); lerNuvemRest(); });
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden){ if(!firebaseRef) carregarFirebaseAuto(); lerNuvemRest(); } });
 
 function doLogin(){
   const val=document.getElementById('loginInput').value.trim();
@@ -2249,13 +2345,20 @@ function enterApp(val,masterFlag){
     render();
   }
   if(firebaseRef){
+    let _rendered=false;
+    const _onceRender=()=>{ if(!_rendered){ _rendered=true; _doRender(); } };
+    // se a leitura travar (sem conexão), mostra o que já tem neste aparelho
+    // e o que a leitura direta da nuvem trouxer — nunca fica em branco
+    setTimeout(_onceRender,6000);
+    lerNuvemRest();
     firebaseRef.once('value',(snap)=>{
       const remote=snap.val();
       if(remote) mergeDB(remote);
-      _doRender();
-    },(err)=>{ console.warn('Firebase once error:',err); _doRender(); });
+      _onceRender();
+    },(err)=>{ console.warn('Firebase once error:',err); _onceRender(); });
   } else {
-    // Firebase ainda carregando - chama render imediatamente e tenta novamente em 3s
+    // Biblioteca ainda carregando/falhou: lê a nuvem direto e renderiza já
+    lerNuvemRest();
     setTimeout(()=>{
       if(firebaseRef && currentUser){
         firebaseRef.once('value',(snap)=>{ if(snap.val()) mergeDB(snap.val()); render(); });
@@ -2436,11 +2539,13 @@ function jsStr(v){ return JSON.stringify(String(v==null?'':v)).replace(/</g,'\\u
 })();
 
 function updateSyncDot(ok){
+  ok = !!ok || _restOk; // leitura/escrita direta na nuvem também é online
   const d=document.getElementById('syncDot');
   const lbl=document.getElementById('syncLabel');
+  if(!d) return;
   d.className='sync-dot'+(ok?'':' off');
-  d.title=ok?'Sync Firebase ativo - clique para sincronizar agora':'Sem sync - clique para tentar reconectar';
-  if(lbl){ lbl.style.display='inline'; lbl.textContent=ok?'🟢 sync':'🔴 offline'; lbl.style.color=ok?'rgba(255,255,255,.6)':'rgba(231,76,60,.8)'; }
+  d.title=ok?'Online — sincronizado com a nuvem':'Offline — sem conexão com a nuvem, tentando reconectar';
+  if(lbl){ lbl.style.display='inline'; lbl.textContent=ok?'🟢 online':'🔴 offline'; lbl.style.color=ok?'rgba(255,255,255,.6)':'rgba(231,76,60,.8)'; }
 }
 
 function calculos(kg,vlrKg,porcoes,aparas,perda){
@@ -5497,7 +5602,7 @@ function iniciarPresenca(){
   if(!firebaseDb || window.__presencaOn) return;
   window.__presencaOn=true;
   try{
-    firebaseDb.ref('.info/connected').on('value',(s)=>{ const ok=s.val()===true; updateSyncDot(ok); atualizarPresencaConexao(ok); });
+    firebaseDb.ref('.info/connected').on('value',(s)=>{ const ok=s.val()===true; updateSyncDot(ok||_restOk); atualizarPresencaConexao(ok||_restOk); });
     firebaseDb.ref('presenceUsuarios').on('value',(snap)=>{
       const el=document.getElementById('onlineUsers');
       if(!el) return;
